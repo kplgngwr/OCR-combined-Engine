@@ -58,32 +58,42 @@ Minimal FastAPI service to OCR Indian FRA forms using a hybrid approach: PaddleO
    curl -X POST http://127.0.0.1:8000/ocr -H "Content-Type: multipart/form-data" -F "file=@samples/claimformat.pdf"
    ```
 
-## Deploying on Render
-Render supports Docker deployments, which is the easiest path for this project because we need Tesseract, Poppler, and OpenCV libraries.
+## Deploying on AWS App Runner
+The Dockerfile in this repo also works on AWS App Runner. Steps to publish:
 
-1. Build and test the container locally:
+1. **Create an ECR repository (one-time):**
+   ```bash
+   aws ecr create-repository --repository-name fra-ocr-api
+   ```
+2. **Authenticate Docker to ECR:**
+   ```bash
+   aws ecr get-login-password --region <region> \
+     | docker login --username AWS --password-stdin <account-id>.dkr.ecr.<region>.amazonaws.com
+   ```
+3. **Build and tag the image:**
    ```bash
    docker build -t fra-ocr-api .
-   docker run --rm -p 8080:8080 fra-ocr-api
+   docker tag fra-ocr-api:latest <account-id>.dkr.ecr.<region>.amazonaws.com/fra-ocr-api:latest
    ```
-2. Push the repo to GitHub.
-3. In Render, create a **Web Service**, pick "Deploy from repo", choose this repository, and select **Docker** for the runtime.
-4. Render will read `Dockerfile` (and optionally `render.yaml`) to build and run the service. Ensure the environment variables are set:
-   - `PORT=8080` (Render provides this automatically but we pin it in `render.yaml`)
-   - `PADDLE_OCR_LANG=latin` (default model; change if needed)
-5. Choose an instance size with at least 2 GB RAM so PaddleOCR can load comfortably.
+4. **Push to ECR:**
+   ```bash
+   docker push <account-id>.dkr.ecr.<region>.amazonaws.com/fra-ocr-api:latest
+   ```
+5. **Create the App Runner service:**
+   - Source: Container registry -> Amazon ECR -> select the pushed image.
+   - Deployment trigger: Automatic (optional but recommended).
+   - Instance configuration: at least 2 vCPU / 4 GB RAM.
+   - Environment variables: set `PORT=8080` and `PADDLE_OCR_LANG=latin`.
+   - Health check path: `/health` (optional, but aligns with the API).
 
-Render handles HTTPS, auto-deploy on git pushes, scaling, and logs out of the box.
+App Runner will pull the image, provision HTTPS, and keep at least one instance running. New pushes to the `latest` tag will trigger a redeploy when using automatic deployments.
 
-## Project structure
-- `api/main.py` – FastAPI app (health + OCR endpoints)
-- `core/ocr_hybrid.py` – OCR pipeline (preprocess, Paddle, Tesseract, PDF handler)
-- `requirements.txt` – Python dependencies
-- `Dockerfile`, `.dockerignore`, `render.yaml` – container and deployment config for Render
-- `scripts/` – helper scripts (warmup, checks)
-- `tests/` – basic smoke tests (require sample files)
+### GitHub Actions CI/CD
+This repository includes `.github/workflows/ci-ecr.yml`, which builds the Docker image and pushes it to ECR on every push to `main` (or via manual dispatch). Configure it by:
 
-## Notes
-- If pdf2image complains about Poppler, ensure the `bin` directory containing `pdftoppm` is on PATH.
-- If Tesseract is missing, add `tesseract.exe` to PATH or set `pytesseract.pytesseract.tesseract_cmd`.
-- PaddleOCR downloads model weights on first run; startup warmup mitigates the initial latency.
+1. Creating an IAM role that GitHub can assume (OIDC). Attach permissions `AmazonEC2ContainerRegistryPowerUser` or a custom policy allowing `ecr:*` for your repo.
+2. In GitHub repo settings -> *Security* -> *Actions* -> *OIDC*, add the trust relationship for the IAM role.
+3. Save the role ARN as repository secret `AWS_ROLE_ARN`.
+4. Optional: adjust `AWS_REGION` and `ECR_REPOSITORY` in the workflow if you deploy to another region or repository name.
+
+Once configured, every push to `main` builds the container in GitHub’s runners and publishes `latest` to your ECR registry. App Runner (with automatic deployments) will pick up the new image.
